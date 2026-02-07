@@ -10,8 +10,10 @@ import csv
 import glob
 import os
 import re
+import shutil
 import sys
 import unicodedata
+from datetime import datetime
 
 
 # === 定数定義 ===
@@ -23,8 +25,10 @@ TEMPLATE_COLUMNS = [
     "併設サービス利用見込み", "備考",
 ]
 
-DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
-OUTPUT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "CRM_Final_Master.csv")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(BASE_DIR, "data")
+OUTPUT_FILE = os.path.join(BASE_DIR, "CRM_Final_Master.csv")
+PROCESSED_DIR = os.path.join(BASE_DIR, "processed")
 
 
 # === ユーティリティ関数 ===
@@ -221,21 +225,23 @@ def validate_records(records: list[dict]) -> bool:
 # === 重複排除 ===
 
 def deduplicate(records: list[dict]) -> list[dict]:
-    """「顧客名」と「住所」が一致するデータは最初の1件のみを残す。"""
-    seen = set()
-    result = []
+    """「顧客名」と「電話番号」の組み合わせで重複チェックし、後から来たレコードを優先する。"""
+    seen: dict[tuple[str, str], int] = {}
+    result: list[dict] = []
     dup_count = 0
 
     for rec in records:
-        key = (rec.get("顧客名", ""), rec.get("住所", ""))
+        key = (rec.get("顧客名", ""), rec.get("電話番号", ""))
         if key in seen:
+            # 後から来たレコード（新規分）を優先 → 上書き
+            result[seen[key]] = rec
             dup_count += 1
-            continue
-        seen.add(key)
-        result.append(rec)
+        else:
+            seen[key] = len(result)
+            result.append(rec)
 
     if dup_count > 0:
-        print(f"[重複排除] {dup_count} 件の重複レコードを除外しました。")
+        print(f"[重複排除] {dup_count} 件の重複レコードを新規データで上書きしました。")
     else:
         print("[重複排除] 重複レコードはありませんでした。")
 
@@ -268,6 +274,42 @@ def find_source_files(data_dir: str) -> dict[str, list[str]]:
     return sources
 
 
+# === 既存マスター読み込み ===
+
+def load_existing_master(filepath: str) -> list[dict]:
+    """既存のCRM_Final_Master.csvを読み込んでベースデータとして返す。"""
+    if not os.path.isfile(filepath):
+        return []
+    print(f"[ベース読込] 既存マスター: {os.path.basename(filepath)}")
+    rows = read_csv_auto(filepath)
+    # テンプレートカラムに合わせて正規化
+    result = []
+    for row in rows:
+        rec = make_empty_record()
+        for col in TEMPLATE_COLUMNS:
+            rec[col] = safe_get(row, col)
+        result.append(rec)
+    print(f"  既存レコード数: {len(result)} 件")
+    return result
+
+
+# === アーカイブ機能 ===
+
+def archive_processed_files(file_paths: list[str]) -> None:
+    """処理済みファイルをprocessed/ディレクトリへタイムスタンプ付きで移動する。"""
+    if not file_paths:
+        return
+    os.makedirs(PROCESSED_DIR, exist_ok=True)
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    print()
+    for fpath in file_paths:
+        basename = os.path.basename(fpath)
+        new_name = f"{timestamp}_{basename}"
+        dest = os.path.join(PROCESSED_DIR, new_name)
+        shutil.move(fpath, dest)
+        print(f"[アーカイブ] {basename} → processed/{new_name}")
+
+
 # === メイン処理 ===
 
 def main():
@@ -276,53 +318,75 @@ def main():
     print("=" * 60)
     print()
 
+    # --- A. 実行可否の判定（スキップ機能） ---
+    if not os.path.isdir(DATA_DIR):
+        print("新規データなし。処理を終了します。")
+        print(f"  （データディレクトリが存在しません: {DATA_DIR}）")
+        return
+
+    csv_files_in_data = glob.glob(os.path.join(DATA_DIR, "*.csv"))
+    if not csv_files_in_data:
+        print("新規データなし。処理を終了します。")
+        print(f"  （{DATA_DIR} 内にCSVファイルがありません）")
+        return
+
     # ソースファイル検索
     sources = find_source_files(DATA_DIR)
+    processed_files: list[str] = []
 
-    all_records: list[dict] = []
+    new_records: list[dict] = []
     report: dict[str, int] = {}
 
-    # A. 病院リスト処理
+    # 病院リスト処理
     for fpath in sources["hospital"]:
         fname = os.path.basename(fpath)
         print(f"[読込] 病院リスト: {fname}")
         rows = read_csv_auto(fpath)
         transformed = transform_hospital(rows)
         report[f"病院({fname})"] = len(transformed)
-        all_records.extend(transformed)
+        new_records.extend(transformed)
+        processed_files.append(fpath)
 
-    # B. 紹介会社リスト処理
+    # 紹介会社リスト処理
     for fpath in sources["agency"]:
         fname = os.path.basename(fpath)
         print(f"[読込] 紹介会社リスト: {fname}")
         rows = read_csv_auto(fpath)
         transformed = transform_agency(rows)
         report[f"紹介会社({fname})"] = len(transformed)
-        all_records.extend(transformed)
+        new_records.extend(transformed)
+        processed_files.append(fpath)
 
-    # C. 包括センターリスト処理
+    # 包括センターリスト処理
     for fpath in sources["houkatsu"]:
         fname = os.path.basename(fpath)
         print(f"[読込] 包括センターリスト: {fname}")
         rows = read_csv_auto(fpath)
         transformed = transform_houkatsu(rows)
         report[f"包括センター({fname})"] = len(transformed)
-        all_records.extend(transformed)
+        new_records.extend(transformed)
+        processed_files.append(fpath)
 
-    if not all_records:
-        print("\n[エラー] 変換対象のレコードが見つかりませんでした。")
-        print(f"  データディレクトリ: {DATA_DIR}")
-        print("  ファイル名に「病院」「紹介会社」「包括」を含むCSVを配置してください。")
-        sys.exit(1)
+    if not new_records:
+        print("\n新規データなし。処理を終了します。")
+        print("  （CSVファイルはありますが、対象種別のデータが含まれていません）")
+        return
 
     print()
 
-    # 重複排除
-    all_records = deduplicate(all_records)
+    # --- B. 差分更新（マージ機能） ---
+    base_records = load_existing_master(OUTPUT_FILE)
+    base_count = len(base_records)
+
+    # ベース（既存） + 新規 の順で結合 → 重複時は新規（後）が優先される
+    merged = base_records + new_records
+
+    print()
+    merged = deduplicate(merged)
     print()
 
     # 検証フェーズ
-    if not validate_records(all_records):
+    if not validate_records(merged):
         print("\n[エラー] 検証に失敗しました。出力を中止します。")
         sys.exit(1)
     print()
@@ -331,26 +395,34 @@ def main():
     with open(OUTPUT_FILE, "w", encoding="utf-8-sig", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=TEMPLATE_COLUMNS, quoting=csv.QUOTE_ALL)
         writer.writeheader()
-        writer.writerows(all_records)
+        writer.writerows(merged)
 
     print(f"[出力完了] {OUTPUT_FILE}")
-    print(f"  合計レコード数: {len(all_records)} 件")
+    print(f"  合計レコード数: {len(merged)} 件")
+
+    # --- C. 処理済みファイルの移動（アーカイブ機能） ---
+    archive_processed_files(processed_files)
+
     print()
 
     # データ整合性レポート
     print("=" * 60)
     print("データ整合性レポート")
     print("=" * 60)
-    print(f"{'ソース':<50} {'件数':>6}")
+    print(f"{'項目':<50} {'件数':>6}")
     print("-" * 60)
-    total = 0
+    if base_count > 0:
+        print(f"  {'既存マスターレコード':<48} {base_count:>6} 件")
+        print("-" * 60)
+    total_new = 0
     for source_name, count in report.items():
         print(f"  {source_name:<48} {count:>6} 件")
-        total += count
+        total_new += count
     print("-" * 60)
-    print(f"  {'抽出合計':<48} {total:>6} 件")
-    print(f"  {'重複排除後':<48} {len(all_records):>6} 件")
+    print(f"  {'新規抽出合計':<48} {total_new:>6} 件")
+    print(f"  {'統合・重複排除後':<48} {len(merged):>6} 件")
     print(f"  {'テンプレートカラム数':<48} {len(TEMPLATE_COLUMNS):>6} 列")
+    print(f"  {'アーカイブ済みファイル数':<48} {len(processed_files):>6} 件")
     print("=" * 60)
 
 
